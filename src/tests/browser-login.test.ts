@@ -24,6 +24,8 @@ import { cleanupTempDirs, fakeCdpPeer, isProcessAlive, makeTempHome, startFakeAp
 const HOST = 'projects.onix.hydra-systems.net';
 const APP = `https://${HOST}`;
 const P = '__Secure-next-auth.session-token';
+const LIVE = '2099-01-01T00:00:00.000Z';
+const EXPIRED = '2000-01-01T00:00:00.000Z';
 
 afterEach(cleanupTempDirs);
 
@@ -134,7 +136,7 @@ describe('captureSession', () => {
       validate: async (c: StoredCookie[]) => {
         validations += 1;
         if (validations < 3) throw new SessionExpiredError();
-        return { accessToken: 't', accessTokenExpires: 'x', cookies: c };
+        return { accessToken: 't', accessTokenExpires: LIVE, cookies: c };
       },
     });
     expect(result.accessToken).toBe('t');
@@ -185,7 +187,7 @@ describe('captureSession', () => {
 });
 
 describe('browserLogin', () => {
-  const ok = { accessToken: 't', accessTokenExpires: 'x', cookies: [] as StoredCookie[] };
+  const ok = { accessToken: 't', accessTokenExpires: LIVE, cookies: [] as StoredCookie[] };
   const cookiesHandler = () => (method: string) => (method === 'Storage.getCookies' ? { cookies: goodCookies } : {});
   const emptyHandler = () => () => ({ cookies: [] });
 
@@ -226,6 +228,7 @@ describe('browserLogin', () => {
       executable: '/bin/browser',
       launch: f.launch,
       validate: async () => ok,
+      closeDelayMs: 0,
       log: (m) => messages.push(m),
     });
     expect(f.launches).toEqual([{ headless: false }]);
@@ -265,6 +268,7 @@ describe('browserLogin', () => {
       validate: async () => ok,
       silentTimeoutMs: 40,
       timeoutMs: 2000,
+      closeDelayMs: 0,
       log: (m) => messages.push(m),
     });
     expect(f.launches).toEqual([{ headless: true }, { headless: false }]);
@@ -302,6 +306,191 @@ describe('browserLogin', () => {
     expect((error as NoBrowserError).hint).toContain('auth login --manual');
     expect((error as NoBrowserError).hint).toContain('HYDRA_ONIX_MCP_BROWSER');
     expect(f.launches).toHaveLength(0);
+  });
+});
+
+interface JarCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  expires: number;
+  secure: boolean;
+  httpOnly: boolean;
+}
+
+/**
+ * A browser with a cookie jar and tabs, holding a Hydra session whose access
+ * token has expired. `signIn(n)` is the session cookie value the n-th opening
+ * of the app without one yields (undefined: it stays on the sign-in page).
+ */
+function staleBrowser(signIn: (n: number) => string | undefined) {
+  const cookie = (name: string, value: string, domain: string): JarCookie => ({
+    name,
+    value,
+    domain,
+    path: '/',
+    expires: -1,
+    secure: true,
+    httpOnly: true,
+  });
+  const PASSPORT = 'passport.onix.hydra-systems.net';
+  let jar = [
+    cookie(`${P}.0`, 'stale', HOST),
+    cookie(`${P}.1`, 'stale', HOST),
+    cookie(`${P}.0`, 'idp', PASSPORT),
+    cookie('theme', 'dark', HOST),
+  ];
+  let tabs = ['tab-0'];
+  let opened = 0;
+  const urls: string[] = [];
+  const handler = (method: string, params?: unknown): unknown => {
+    if (method === 'Storage.getCookies') return { cookies: jar };
+    if (method === 'Storage.setCookies') {
+      for (const c of (params as { cookies: JarCookie[] }).cookies) {
+        jar = jar.filter((x) => !(x.name === c.name && x.domain === c.domain && x.path === c.path));
+        if (c.expires < 0 || c.expires * 1000 > Date.now()) jar.push(c);
+      }
+      return {};
+    }
+    if (method === 'Target.getTargets') {
+      return { targetInfos: [...tabs.map((targetId) => ({ targetId, type: 'page' })), { targetId: 'sw', type: 'service_worker' }] };
+    }
+    if (method === 'Target.createTarget') {
+      const targetId = `tab-${++opened}`;
+      tabs.push(targetId);
+      urls.push((params as { url: string }).url);
+      const value = signIn(opened);
+      if (value && !jar.some((c) => c.domain === HOST && c.name.startsWith(P))) jar.push(cookie(P, value, HOST));
+      return { targetId };
+    }
+    if (method === 'Target.closeTarget') {
+      tabs = tabs.filter((t) => t !== (params as { targetId: string }).targetId);
+      return { success: true };
+    }
+    return {};
+  };
+  return { handler, urls, jar: () => jar.map((c) => `${c.domain} ${c.name}=${c.value}`), tabs: () => tabs };
+}
+
+/** The session endpoint: a token that is live only for a cookie from a new sign-in. */
+const staleAware = async (cookies: StoredCookie[]) => {
+  const live = cookies.every((c) => c.value === 'fresh');
+  return { accessToken: live ? 'live-token' : 'dead-token', accessTokenExpires: live ? LIVE : EXPIRED, cookies };
+};
+
+describe('a web session whose access token has expired', () => {
+  it('is dropped from the browser and replaced by signing in again', async () => {
+    const browser = staleBrowser(() => 'fresh');
+    const f = fakeLauncher(() => browser.handler);
+    const result = await captureSession({ ...base, timeoutMs: 2000, launch: f.launch, validate: staleAware });
+    expect(result.accessToken).toBe('live-token');
+    // Only the app's own session goes: the identity provider still knows the user.
+    expect(browser.jar()).toEqual([
+      `passport.onix.hydra-systems.net ${P}.0=idp`,
+      `${HOST} theme=dark`,
+      `${HOST} ${P}=fresh`,
+    ]);
+    expect(browser.urls).toEqual([`${APP}/`]);
+    expect(browser.tabs()).toEqual(['tab-1']);
+  });
+
+  it('is dropped again when a request already in flight brings it back', async () => {
+    const browser = staleBrowser((n) => (n === 1 ? 'stale-again' : 'fresh'));
+    const f = fakeLauncher(() => browser.handler);
+    const result = await captureSession({ ...base, timeoutMs: 2000, launch: f.launch, validate: staleAware });
+    expect(result.accessToken).toBe('live-token');
+  });
+
+  it('opens a visible window when the silent attempt cannot get a live token', async () => {
+    const { paths } = await makeTempHome();
+    const profileDir = `${paths.home}/profile`;
+    await mkdir(profileDir, { recursive: true });
+    // Silent: nobody there to sign in. Visible: the profile still holds the stale session.
+    const f = fakeLauncher((n) => staleBrowser(() => (n === 0 ? undefined : 'fresh')).handler);
+    const result = await browserLogin({
+      appUrl: APP,
+      profileDir,
+      interactive: true,
+      executable: '/bin/browser',
+      launch: f.launch,
+      validate: staleAware,
+      pollMs: 5,
+      silentTimeoutMs: 60,
+      timeoutMs: 2000,
+      closeDelayMs: 0,
+    });
+    expect(f.launches).toEqual([{ headless: true }, { headless: false }]);
+    expect(result.accessToken).toBe('live-token');
+  });
+
+  it('is not retried for ever when every sign-in yields an expired token', async () => {
+    const browser = staleBrowser((n) => `stale-${n}`);
+    const f = fakeLauncher(() => browser.handler);
+    const error = await captureSession({ ...base, timeoutMs: 200, launch: f.launch, validate: staleAware }).catch(
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(LoginTimeoutError);
+    expect((error as LoginTimeoutError).hint).toContain('already expired');
+    expect((error as LoginTimeoutError).hint).not.toContain('dead-token');
+    expect(browser.urls).toHaveLength(3);
+  });
+});
+
+describe('pause before closing the login window', () => {
+  const signedIn = () => (method: string) => (method === 'Storage.getCookies' ? { cookies: goodCookies } : {});
+  const validate = async (cookies: StoredCookie[]) => ({ accessToken: 't', accessTokenExpires: LIVE, cookies });
+
+  it('keeps a visible window open for a while and says why', async () => {
+    const f = fakeLauncher(signedIn);
+    const messages: string[] = [];
+    let done = false;
+    const login = captureSession({
+      ...base,
+      headless: false,
+      timeoutMs: 2000,
+      closeDelayMs: 300,
+      launch: f.launch,
+      validate,
+      log: (m) => messages.push(m),
+    }).finally(() => (done = true));
+    await waitFor(() => messages.length > 0);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(done).toBe(false);
+    expect(f.peers[0]?.calls).not.toContain('Browser.close');
+    expect(messages).toEqual([expect.stringMatching(/closes in .* save your password/)]);
+
+    expect((await login).accessToken).toBe('t');
+    expect(f.peers[0]?.calls).toContain('Browser.close');
+  });
+
+  it('ends early, still signed in, when the user closes the browser', async () => {
+    const f = fakeLauncher(signedIn);
+    const login = captureSession({
+      ...base,
+      headless: false,
+      timeoutMs: 2000,
+      closeDelayMs: 60_000,
+      launch: f.launch,
+      validate,
+      log: () => setTimeout(() => f.peers[0]?.close(), 20),
+    });
+    expect((await login).accessToken).toBe('t');
+  });
+
+  it('does not hold up a headless login', async () => {
+    const f = fakeLauncher(signedIn);
+    const messages: string[] = [];
+    const login = captureSession({
+      ...base,
+      timeoutMs: 2000,
+      closeDelayMs: 60_000,
+      launch: f.launch,
+      validate,
+      log: (m) => messages.push(m),
+    });
+    expect((await login).accessToken).toBe('t');
+    expect(messages).toEqual([]);
   });
 });
 
@@ -372,7 +561,7 @@ describe('shutdown', () => {
       ...base,
       timeoutMs: 2000,
       launch,
-      validate: async (cookies) => ({ accessToken: 't', accessTokenExpires: 'x', cookies }),
+      validate: async (cookies) => ({ accessToken: 't', accessTokenExpires: LIVE, cookies }),
     });
     expect(events).toEqual(['closed', 'kill']);
   });

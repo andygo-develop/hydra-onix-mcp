@@ -22,6 +22,8 @@ export const FALLBACK_TOKEN_TTL_MS = 1_500_000;
 export const LOGIN_TIMEOUT_MS = 300_000;
 /** How long a headless, no-prompt login attempt may take. */
 export const SILENT_LOGIN_TIMEOUT_MS = 20_000;
+/** How long a visible login window stays open after signing in, so the password can be saved. */
+export const LOGIN_CLOSE_DELAY_MS = 30_000;
 /** A login lock older than this is considered abandoned. */
 export const LOCK_STALE_MS = 60_000;
 /** Interval between checks for the session cookie during login. */
