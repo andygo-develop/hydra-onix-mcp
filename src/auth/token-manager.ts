@@ -14,7 +14,7 @@ import { HarnessError, commandHint } from '../errors.js';
 import { logger } from '../logger.js';
 import type { HydraPaths } from '../paths.js';
 import { browserLogin } from './browser/login.js';
-import { HydraUnavailableError, SessionExpiredError, refreshSession } from './session.js';
+import { HydraUnavailableError, SessionExpiredError, StaleTokenError, hasLiveToken, refreshSession } from './session.js';
 import type { SessionResult, StoredCookie } from './session.js';
 import { CorruptCredentialsError, CredentialStore, toCredentials, type AppCredentials } from './store.js';
 
@@ -112,16 +112,18 @@ export class TokenManager {
           if (!(error instanceof SessionExpiredError)) throw error;
         }
       }
-      result ??= await this.runLogin(interactive);
+      result ??= await this.runLogin(rejected, interactive);
 
       await this.store.write(toCredentials(result, this.now()));
       return result.accessToken;
     });
   }
 
-  private async runLogin(interactive: boolean): Promise<SessionResult> {
+  private async runLogin(rejected: string | undefined, interactive: boolean): Promise<SessionResult> {
     try {
-      return await this.login({ interactive });
+      const result = await this.login({ interactive });
+      if (!this.isFresh(result, rejected)) throw new StaleTokenError();
+      return result;
     } catch (error) {
       if (error instanceof HydraUnavailableError || error instanceof CorruptCredentialsError) throw error;
       throw new LoginRequiredError({ cause: error });
@@ -129,8 +131,7 @@ export class TokenManager {
   }
 
   private isFresh(r: SessionResult, rejected: string | undefined): boolean {
-    const expires = Date.parse(r.accessTokenExpires);
-    return r.accessToken !== rejected && !Number.isNaN(expires) && expires > this.now().getTime();
+    return r.accessToken !== rejected && hasLiveToken(r, this.now());
   }
 
   private isValid(c: AppCredentials | undefined): c is ValidCredentials {

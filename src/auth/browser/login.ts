@@ -3,16 +3,30 @@
  *
  * The browser is driven over `--remote-debugging-pipe` (no port is opened).
  * We poll `Storage.getCookies` until the next-auth session cookies appear and
- * the app accepts them, then close the browser. Neither messages nor errors
- * here may contain cookie or token values.
+ * the app accepts them, then close the browser. A session that only yields an
+ * expired access token is dropped from the browser, so that the app signs in
+ * again. Neither messages nor errors here may contain cookie or token values.
  */
 import { spawn } from 'node:child_process';
 import { mkdir, stat } from 'node:fs/promises';
 import type { Readable, Writable } from 'node:stream';
 
-import { COOKIE_POLL_MS, LOGIN_TIMEOUT_MS, SESSION_COOKIE_PREFIX, SILENT_LOGIN_TIMEOUT_MS } from '../../constants.js';
+import {
+  COOKIE_POLL_MS,
+  LOGIN_CLOSE_DELAY_MS,
+  LOGIN_TIMEOUT_MS,
+  SESSION_COOKIE_PREFIX,
+  SILENT_LOGIN_TIMEOUT_MS,
+} from '../../constants.js';
 import { HarnessError, commandHint } from '../../errors.js';
-import { refreshSession, SessionExpiredError, type SessionResult, type StoredCookie } from '../session.js';
+import {
+  hasLiveToken,
+  refreshSession,
+  SessionExpiredError,
+  StaleTokenError,
+  type SessionResult,
+  type StoredCookie,
+} from '../session.js';
 import { connectPipe, type CdpConnection } from './cdp-pipe.js';
 import { findBrowser } from './find.js';
 
@@ -32,6 +46,12 @@ export type BrowserLauncher = (a: {
 const EARLY_EXIT_MS = 1_000;
 /** How long to let the browser flush its profile after `Browser.close`. */
 const SHUTDOWN_GRACE_MS = 5_000;
+/**
+ * How often one login may drop a stale web session. Once is not enough: a
+ * request in flight can set the old session again. Endless would reload the
+ * page for ever when every new token looks expired (a wrong clock).
+ */
+const MAX_SESSION_RESETS = 3;
 
 type Validate = (cookies: StoredCookie[]) => Promise<SessionResult>;
 
@@ -167,15 +187,21 @@ interface CdpCookie {
   value: string;
   domain: string;
   expires: number;
+  path?: string;
+  secure?: boolean;
+  httpOnly?: boolean;
+}
+
+function isAppCookie(c: CdpCookie, appUrl: string): boolean {
+  const host = new URL(appUrl).hostname;
+  return c.name.startsWith(SESSION_COOKIE_PREFIX) && (c.domain === host || c.domain === `.${host}`);
 }
 
 /** Session cookies that belong to the app host (not Passport or other hosts). */
 export function appCookies(cdpCookies: CdpCookie[], appUrl: string): StoredCookie[] {
-  const host = new URL(appUrl).hostname;
   const result: StoredCookie[] = [];
   for (const c of cdpCookies) {
-    if (!c.name.startsWith(SESSION_COOKIE_PREFIX)) continue;
-    if (c.domain !== host && c.domain !== `.${host}`) continue;
+    if (!isAppCookie(c, appUrl)) continue;
     const cookie: StoredCookie = { name: c.name, value: c.value };
     if (typeof c.expires === 'number' && c.expires > 0) cookie.expires = new Date(c.expires * 1000).toISOString();
     result.push(cookie);
@@ -187,10 +213,38 @@ function cookieKey(cookies: StoredCookie[]): string {
   return JSON.stringify(cookies.map((c) => [c.name, c.value]).sort());
 }
 
-async function waitForClose(cdp: CdpConnection): Promise<void> {
+/**
+ * Drops the app's own web session from the browser and opens the app afresh,
+ * which signs in again. Identity provider cookies stay, so that may need no
+ * password.
+ */
+async function resetAppSession(cdp: CdpConnection, cookies: CdpCookie[], appUrl: string, url: string): Promise<void> {
+  // The browser-wide endpoint has no "delete cookie": storing one that has expired removes it.
+  const expired = cookies
+    .filter((c) => isAppCookie(c, appUrl))
+    .map((c) => ({
+      name: c.name,
+      value: '',
+      domain: c.domain,
+      path: c.path ?? '/',
+      secure: c.secure ?? true,
+      httpOnly: c.httpOnly ?? true,
+      expires: 1,
+    }));
+  await cdp.send('Storage.setCookies', { cookies: expired });
+  const { targetInfos } = await cdp.send<{ targetInfos: Array<{ targetId: string; type: string }> }>('Target.getTargets');
+  // Open the new tab first: closing the last one would close the window.
+  await cdp.send('Target.createTarget', { url });
+  for (const { targetId, type } of targetInfos) {
+    if (type === 'page') await cdp.send('Target.closeTarget', { targetId });
+  }
+}
+
+/** Waits until the browser is gone, at most `ms`. */
+async function waitForClose(cdp: CdpConnection, ms: number): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const grace = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, SHUTDOWN_GRACE_MS);
+    timer = setTimeout(resolve, ms);
   });
   await Promise.race([cdp.closed, grace]);
   clearTimeout(timer);
@@ -203,18 +257,23 @@ export async function captureSession(o: {
   headless: boolean;
   timeoutMs: number;
   pollMs?: number;
+  /** How long a visible window stays open once signed in. */
+  closeDelayMs?: number;
   launch?: BrowserLauncher;
   validate?: Validate;
+  log?: (m: string) => void;
 }): Promise<SessionResult> {
   const launch = o.launch ?? launchChrome;
   const pollMs = o.pollMs ?? COOKIE_POLL_MS;
   const validate = o.validate ?? ((cookies) => refreshSession(o.appUrl, cookies));
+  const closeDelayMs = o.headless ? 0 : (o.closeDelayMs ?? LOGIN_CLOSE_DELAY_MS);
+  const url = `${o.appUrl.replace(/\/+$/, '')}/`;
   const deadline = Date.now() + o.timeoutMs;
 
   const { cdp, kill, launchFailure } = await launch({
     executable: o.executable,
     profileDir: o.profileDir,
-    url: `${o.appUrl.replace(/\/+$/, '')}/`,
+    url,
     headless: o.headless,
   });
 
@@ -225,15 +284,18 @@ export async function captureSession(o: {
     });
     let lastKey: string | undefined;
     let lastError: string | undefined;
+    let resets = 0;
 
     const gone = (): Error => launchFailure?.() ?? new LoginCancelledError();
 
     while (Date.now() < deadline) {
       if (closed) throw gone();
+      let browserCookies: CdpCookie[] = [];
       let cookies: StoredCookie[] = [];
       try {
         const reply = await cdp.send<{ cookies?: CdpCookie[] }>('Storage.getCookies');
-        cookies = appCookies(reply.cookies ?? [], o.appUrl);
+        browserCookies = reply.cookies ?? [];
+        cookies = appCookies(browserCookies, o.appUrl);
       } catch {
         if (closed) throw gone();
       }
@@ -243,16 +305,27 @@ export async function captureSession(o: {
         lastKey = key;
         try {
           const session = await validate(cookies);
+          if (!hasLiveToken(session, new Date())) throw new StaleTokenError();
+          if (closeDelayMs > 0) {
+            const seconds = Math.ceil(closeDelayMs / 1000);
+            o.log?.(`Signed in. The window closes in ${seconds} seconds, so you can save your password in it.`);
+            await waitForClose(cdp, closeDelayMs);
+          }
           const closing = await cdp.send('Browser.close').then(
             () => true,
             () => false,
           );
           // Let Chrome flush the profile (cookies) before we ever kill it.
-          if (closing) await waitForClose(cdp);
+          if (closing) await waitForClose(cdp, SHUTDOWN_GRACE_MS);
           return session;
         } catch (error) {
           if (!(error instanceof SessionExpiredError)) {
             lastError = error instanceof Error ? error.message : String(error);
+          }
+          if (error instanceof StaleTokenError && resets < MAX_SESSION_RESETS) {
+            resets += 1;
+            // A failure here means the browser is going away, which the next round reports.
+            await resetAppSession(cdp, browserCookies, o.appUrl, url).catch(() => undefined);
           }
         }
       }
@@ -291,8 +364,11 @@ export async function browserLogin(o: {
   find?: () => Promise<string | undefined>;
   launch?: BrowserLauncher;
   validate?: Validate;
+  pollMs?: number;
   silentTimeoutMs?: number;
   timeoutMs?: number;
+  /** How long the visible window stays open once signed in. */
+  closeDelayMs?: number;
   log?: (m: string) => void;
 }): Promise<SessionResult> {
   const executable = o.executable ?? (await (o.find ?? findBrowser)());
@@ -311,6 +387,9 @@ export async function browserLogin(o: {
     profileDir: o.profileDir,
     launch: o.launch,
     validate: o.validate,
+    pollMs: o.pollMs,
+    closeDelayMs: o.closeDelayMs,
+    log: o.log,
   };
   if (hadProfile) {
     o.log?.('Checking for an existing Hydra sign-in...');

@@ -204,6 +204,21 @@ describe('auth login', () => {
     expect(seen).toBeUndefined();
   });
 
+  it.each([
+    ['auth login', {}],
+    ['auth login --force', { force: true }],
+    ['auth login --manual', { manual: true }],
+  ])('%s never reports success with an expired token', async (_name, options) => {
+    const { env, paths } = await makeTempHome();
+    const expired = async () => ({ ...session(), accessTokenExpires: '2000-01-01T00:00:00.000Z' });
+
+    await expect(runAuthLogin({ env, login: expired, pasteLogin: expired, ...options })).rejects.toMatchObject({
+      name: 'StaleTokenError',
+      hint: expect.stringContaining('auth logout'),
+    });
+    expect(existsSync(paths.credentialsFile)).toBe(false);
+  });
+
   it('falls back to the manual paste login on a terminal when no browser is found', async () => {
     const { env } = await makeTempHome();
     const pasteLogin = vi.fn(async () => session());

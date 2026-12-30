@@ -11,7 +11,13 @@ import { findBrowser } from '../../../auth/browser/find.js';
 import { browserLogin, NoBrowserError } from '../../../auth/browser/login.js';
 import { manualLogin } from '../../../auth/manual-login.js';
 import { LoginRequiredError, TokenManager } from '../../../auth/token-manager.js';
-import { SessionExpiredError, type SessionResult, type SessionUser } from '../../../auth/session.js';
+import {
+  hasLiveToken,
+  SessionExpiredError,
+  StaleTokenError,
+  type SessionResult,
+  type SessionUser,
+} from '../../../auth/session.js';
 import { CredentialStore, toCredentials } from '../../../auth/store.js';
 import { appUrl } from '../../../constants.js';
 import { logger } from '../../../logger.js';
@@ -82,7 +88,9 @@ export async function runAuthLogin(o: AuthLoginOptions = {}): Promise<AuthLoginR
       await store.read();
     }
     const result = await signIn();
-    await store.write(toCredentials(result, new Date()));
+    const now = new Date();
+    if (!hasLiveToken(result, now)) throw new StaleTokenError();
+    await store.write(toCredentials(result, now));
     const out: AuthLoginResult = {};
     if (result.user) out.user = result.user;
     if (result.sessionExpires) out.sessionExpires = result.sessionExpires;

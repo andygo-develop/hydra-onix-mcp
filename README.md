@@ -63,13 +63,16 @@ hydra-onix-mcp setup
   read.
 - A visible Chrome window opens on the Hydra sign-in page. You sign in as you
   normally would; the tool then reads the session cookies from that window
-  and closes it.
+  and closes it **30 seconds later**, so you have time to accept Chrome's offer
+  to save your password. It is saved in the dedicated profile only, so
+  `auth logout` deletes it too (unless you pass `--keep-profile`).
 - The session cookies are stored in `~/.hydra-onix-mcp/credentials.json`. The
   Hydra session lasts **7 days**.
 - Access tokens are short-lived (about **1 hour**). They are renewed
   automatically from the stored session, a minute before they expire, with no
   window and no prompt.
-- When the 7-day session expires, the tool first tries a **silent re-login**
+- When the session expires, or Hydra keeps returning an access token that has
+  already expired, the tool drops the old session and tries a **silent re-login**
   in the dedicated profile (headless, no window). Only if that fails does it
   show the visible window again.
 - **No browser?** `auth login --manual` lets you paste the session cookies by
@@ -250,8 +253,21 @@ Or skip the browser and paste the cookies: `npx @andygo.dev/hydra-onix-mcp auth 
 npx @andygo.dev/hydra-onix-mcp auth login
 ```
 
-then reconnect the server in your agent. Use `auth login --force` to discard a
-broken session, and `doctor` to see what else is wrong.
+then reconnect the server in your agent. Run `doctor` to see what else is wrong.
+`auth login --force` only discards `credentials.json` (for example when the file
+is corrupt); it keeps the browser profile and its Hydra session.
+
+**"Unauthenticated", or an access token that has already expired.** Hydra can
+keep returning the same expired token while its web session is still alive.
+`auth login` detects this and signs in again. If it still fails, start from a
+clean browser profile:
+
+```bash
+npx @andygo.dev/hydra-onix-mcp auth logout
+npx @andygo.dev/hydra-onix-mcp auth login
+```
+
+If that does not help either, check that your computer's clock is right.
 
 **Entry "registered, not ours".** An older `hydra-onix` entry already exists
 (for example an HTTP entry with a hand-maintained `Authorization` header). It is

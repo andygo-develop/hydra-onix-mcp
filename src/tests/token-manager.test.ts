@@ -2,7 +2,7 @@ import { writeFile } from 'node:fs/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CorruptCredentialsError, CredentialStore, type AppCredentials } from '../auth/store.js';
-import { HydraUnavailableError, SessionExpiredError, type SessionResult, type StoredCookie } from '../auth/session.js';
+import { HydraUnavailableError, SessionExpiredError, StaleTokenError, type SessionResult, type StoredCookie } from '../auth/session.js';
 import { LoginCancelledError, NoBrowserError } from '../auth/browser/login.js';
 import { LoginRequiredError, TokenManager } from '../auth/token-manager.js';
 import type { HydraPaths } from '../paths.js';
@@ -313,6 +313,28 @@ describe('TokenManager', () => {
     expect(f.refreshCalls).toHaveLength(1);
     expect(f.loginCalls).toEqual([{ interactive: true }]);
     expect((await store.read())?.accessToken).toBe('login-token');
+  });
+
+  it.each([
+    ['already expired', () => ({ ...session('dead-token'), accessTokenExpires: inMs(-1) })],
+    ['the rejected one again', () => session('old-token')],
+  ])('requires a login, saving nothing, when a login yields a token that is %s', async (_name, result) => {
+    await setup();
+    const before = stored('old-token', 10 * 60_000);
+    await store.write(before);
+    const f = fakes({
+      refresh: async () => {
+        throw new SessionExpiredError();
+      },
+      login: async () => result(),
+    });
+    const error = await manager(f)
+      .onUnauthorized('old-token', { interactive: true })
+      .catch((e: unknown) => e as LoginRequiredError);
+    expect(error).toBeInstanceOf(LoginRequiredError);
+    expect((error as LoginRequiredError).cause).toBeInstanceOf(StaleTokenError);
+    expect((error as LoginRequiredError).hint).toContain('auth logout');
+    expect(await store.read()).toEqual(before);
   });
 
   it('starts a new flight after a failed one', async () => {

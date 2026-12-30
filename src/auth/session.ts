@@ -53,6 +53,28 @@ export class HydraUnavailableError extends HarnessError {
   }
 }
 
+/**
+ * The web session is live but only yields an access token that cannot be used:
+ * Hydra keeps returning the token it issued at sign-in, even once expired.
+ */
+export class StaleTokenError extends HarnessError {
+  constructor() {
+    super('Hydra returned an access token that has already expired or was rejected.', {
+      hint:
+        'Sign out of Hydra and sign in again. ' +
+        commandHint('npx @andygo.dev/hydra-onix-mcp auth logout', 'npx @andygo.dev/hydra-onix-mcp auth login') +
+        "\n\nIf that does not help, check that your computer's clock is right.",
+    });
+    this.name = 'StaleTokenError';
+  }
+}
+
+/** Whether the session's access token has not expired yet. */
+export function hasLiveToken(session: Pick<SessionResult, 'accessTokenExpires'>, now: Date): boolean {
+  // An unreadable date parses to NaN, which never compares as later.
+  return Date.parse(session.accessTokenExpires) > now.getTime();
+}
+
 export function cookieHeader(cookies: StoredCookie[]): string {
   return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
 }
